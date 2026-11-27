@@ -2134,9 +2134,9 @@ def _quote_item_label(line: dict) -> str:
     return f"{line['地番']}（追加料金・{line['計算']}）"
 
 
-def _quote_risk_detail(risk_lines: list[dict]) -> str:
-    """見積書の「リスク引き受け料」の行に添える、対象の筆と区分。"""
-    return "、".join(f"{line['地番']}（{line['ハザード判定']}・{line['計算']}）" for line in risk_lines)
+def _quote_risk_label(line: dict) -> str:
+    """見積書の「リスク引き受け料」の内訳1行（筆ごと）。"""
+    return f"{line['地番']}（{line['計算']}）"
 
 
 def _quote_doc_url(total: int, rows: list[dict], plan: dict | None = None) -> str:
@@ -2145,9 +2145,9 @@ def _quote_doc_url(total: int, rows: list[dict], plan: dict | None = None) -> st
     for line in ((plan or {}).get("frame_lines") or []) + ((plan or {}).get("extra_lines") or []):
         if line.get("_amount", 0) > 0:
             params.append(("item", f"{_quote_item_label(line)}|{line['_amount']}"))
-    risk_lines = [line for line in ((plan or {}).get("risk_lines") or []) if line.get("_amount", 0) > 0]
-    if risk_lines:
-        params.append(("risk", f"{_quote_risk_detail(risk_lines)}|{sum(line['_amount'] for line in risk_lines)}"))
+    for line in (plan or {}).get("risk_lines") or []:
+        if line.get("_amount", 0) > 0:
+            params.append(("risk", f"{_quote_risk_label(line)}|{line['_amount']}"))
     receipt = str(st.session_state.get("receipt_no") or "").strip()
     if receipt:
         params.append(("receipt", receipt))
