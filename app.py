@@ -1898,14 +1898,15 @@ if default_town:
     st.caption("町を選んで地番を書き、「この地番を追加」を押してください。別の町も同じ手順で一覧に足せます。")
 submitted = st.button("🔍 査定・ハザード調査を実行する", type="primary")
 
-# 引き取り費用。レッドとイエローは税額より下限が優先され、「リスク引き受け料」として独立した行で足す。
+# 引き取り費用（最新の不動産引き取り料金規定）
+# ・基本料金 / 4筆目以降は税額区分
+# ・警戒区域（イエロー）・特別警戒区域（レッド）は、通常料金に加えて面積1,000㎡ごとに加算
 _QUOTE_BASIC_PARCELS = 3
 _QUOTE_BASIC_TAX_LIMIT = 10_000
 _QUOTE_BASIC_FEE = 300_000
-_QUOTE_RED_FLOOR = 200_000
-_QUOTE_RED_RATE = 2.0
-_QUOTE_YELLOW_FLOOR = 100_000
-_QUOTE_YELLOW_RATE = 1.5
+_QUOTE_AREA_UNIT_M2 = 1_000
+_QUOTE_YELLOW_PER_1000M2 = 100_000
+_QUOTE_RED_PER_1000M2 = 200_000
 
 
 def _quote_yen(value: float) -> int:
@@ -1925,31 +1926,52 @@ def _quote_zone(value: object) -> str:
     return "通常"
 
 
-def _quote_amount(zone: str, tax: int) -> tuple[int, str]:
-    """イエローとレッドだけ、税額より下限を優先して倍率を掛ける。"""
+def _quote_area_m2(value: object) -> float:
+    if value is None:
+        return 0.0
+    if isinstance(value, (int, float)):
+        return max(0.0, float(value))
+    text = (
+        str(value)
+        .replace("㎡", "")
+        .replace("m2", "")
+        .replace("m²", "")
+        .replace(",", "")
+        .replace("，", "")
+        .strip()
+    )
+    if not text:
+        return 0.0
+    try:
+        return max(0.0, float(text))
+    except ValueError:
+        return 0.0
+
+
+def _quote_area_units(area_m2: float) -> int:
+    """1,000㎡ごとに切り上げ。面積未入力でも警戒区域内なら最低1単位で仮計算する。"""
+    if area_m2 <= 0:
+        return 1
+    return max(1, math.ceil(area_m2 / _QUOTE_AREA_UNIT_M2))
+
+
+def _quote_risk_amount(zone: str, area_m2: float) -> tuple[int, str]:
+    """警戒区域・特別警戒区域のリスク引受料（通常料金への加算）。"""
     if zone == "レッド":
-        basis = max(tax, _QUOTE_RED_FLOOR)
-        amount = _quote_yen(basis * _QUOTE_RED_RATE)
-        source = (
-            f"固定資産税額 {_yen_text(tax)}"
-            if tax > _QUOTE_RED_FLOOR
-            else f"下限 {_yen_text(_QUOTE_RED_FLOOR)}"
-        )
-        return amount, f"{source} × {_QUOTE_RED_RATE:.1f}"
+        units = _quote_area_units(area_m2)
+        amount = units * _QUOTE_RED_PER_1000M2
+        area_note = f"{area_m2:,.1f}㎡" if area_m2 > 0 else "面積未入力→1,000㎡分で仮計算"
+        return amount, f"特別警戒区域 {area_note} / {units}×{_yen_text(_QUOTE_RED_PER_1000M2)}"
     if zone == "イエロー":
-        basis = max(tax, _QUOTE_YELLOW_FLOOR)
-        amount = _quote_yen(basis * _QUOTE_YELLOW_RATE)
-        source = (
-            f"固定資産税額 {_yen_text(tax)}"
-            if tax > _QUOTE_YELLOW_FLOOR
-            else f"下限 {_yen_text(_QUOTE_YELLOW_FLOOR)}"
-        )
-        return amount, f"{source} × {_QUOTE_YELLOW_RATE:.1f}"
+        units = _quote_area_units(area_m2)
+        amount = units * _QUOTE_YELLOW_PER_1000M2
+        area_note = f"{area_m2:,.1f}㎡" if area_m2 > 0 else "面積未入力→1,000㎡分で仮計算"
+        return amount, f"警戒区域 {area_note} / {units}×{_yen_text(_QUOTE_YELLOW_PER_1000M2)}"
     return 0, ""
 
 
 def _quote_extra_amount(tax: int) -> tuple[int, str]:
-    """4筆目以降の通常の筆。年間固定資産税額の区分で加算する。"""
+    """基本枠に入らない筆。年間固定資産税額の区分で加算する。"""
     if tax <= 0:
         return 100_000, "免税点未満（非課税）"
     if tax <= 1_500:
@@ -1981,18 +2003,33 @@ def _quote_rows(raw_rows: object) -> list[dict]:
         if tax < 0:
             tax = 0
         zone = _quote_zone(record.get("ハザード判定"))
-        if not chiban and tax == 0 and zone == "通常":
+        area_m2 = _quote_area_m2(record.get("面積_m2", record.get("地積")))
+        if not chiban and tax == 0 and zone == "通常" and area_m2 <= 0:
             continue
-        rows.append({"地番": chiban or "（地番未入力）", "固定資産税額": tax, "ハザード判定": zone})
+        rows.append(
+            {
+                "地番": chiban or "（地番未入力）",
+                "固定資産税額": tax,
+                "ハザード判定": zone,
+                "面積_m2": area_m2,
+            }
+        )
     return rows
 
 
 def _quote_plan(rows: list[dict]) -> dict:
-    """通常は料金表、イエローとレッドは特別料金。基本枠は合計が最も安い組み合わせ。"""
+    """通常料金（基本枠＋追加）に、警戒区域のリスク引受料を加算する。"""
     priced = []
     for index, row in enumerate(rows):
-        amount, formula = _quote_amount(row["ハザード判定"], row["固定資産税額"])
-        priced.append({**row, "index": index, "hazard_amount": amount, "hazard_formula": formula})
+        risk_amount, risk_formula = _quote_risk_amount(row["ハザード判定"], row.get("面積_m2") or 0.0)
+        priced.append(
+            {
+                **row,
+                "index": index,
+                "risk_amount": risk_amount,
+                "risk_formula": risk_formula,
+            }
+        )
 
     def candidates(size: int, start: int, chosen: tuple[int, ...]):
         if len(chosen) == size:
@@ -2003,46 +2040,43 @@ def _quote_plan(rows: list[dict]) -> dict:
 
     def total_for(frame: tuple[int, ...]) -> int:
         inside = set(frame)
-        basic = _QUOTE_BASIC_FEE if any(priced[index]["ハザード判定"] == "通常" for index in inside) else 0
-        hazard = sum(item["hazard_amount"] for item in priced)
+        basic = _QUOTE_BASIC_FEE if frame else 0
         extra = 0
         for item in priced:
-            if item["index"] in inside or item["ハザード判定"] != "通常":
+            if item["index"] in inside:
                 continue
             fee, _formula = _quote_extra_amount(item["固定資産税額"])
             extra += fee
-        return basic + hazard + extra
+        risk = sum(item["risk_amount"] for item in priced)
+        return basic + extra + risk
 
-    must_cover_normal = any(
-        item["ハザード判定"] == "通常" and item["固定資産税額"] <= _QUOTE_BASIC_TAX_LIMIT for item in priced
-    )
+    must_cover = any(item["固定資産税額"] <= _QUOTE_BASIC_TAX_LIMIT for item in priced)
     best_key = None
     best_frame: tuple[int, ...] = ()
     for size in range(0, min(_QUOTE_BASIC_PARCELS, len(priced)) + 1):
         for frame in candidates(size, 0, ()):
-            if must_cover_normal and not any(priced[index]["ハザード判定"] == "通常" for index in frame):
+            if must_cover and size == 0:
                 continue
             tax_sum = sum(priced[index]["固定資産税額"] for index in frame)
             if tax_sum > _QUOTE_BASIC_TAX_LIMIT:
                 continue
             total = total_for(frame)
-            hazard_inside = sum(1 for index in frame if priced[index]["ハザード判定"] != "通常")
-            # 金額が同じなら、割増のある筆を基本枠へ入れ、入る筆数を多くする。
-            key = (total, -hazard_inside, -len(frame), tax_sum, frame)
+            # 金額が同じなら、入る筆数を多くする。
+            key = (total, -len(frame), tax_sum, frame)
             if best_key is None or key < best_key:
                 best_key = key
                 best_frame = frame
 
     frame_indexes = set(best_frame)
-    normals = [item for item in priced if item["index"] in frame_indexes and item["ハザード判定"] == "通常"]
+    frame_parcels = [item for item in priced if item["index"] in frame_indexes]
     frame_lines = []
-    if normals:
+    if frame_parcels:
         frame_lines.append(
             {
-                "地番": "、".join(item["地番"] for item in normals),
-                "ハザード判定": "通常",
-                "固定資産税額": _yen_text(sum(item["固定資産税額"] for item in normals)),
-                "計算": f"基本引き取り料金（{len(normals)}筆・税込）",
+                "地番": "、".join(item["地番"] for item in frame_parcels),
+                "ハザード判定": "／".join(sorted({item["ハザード判定"] for item in frame_parcels})),
+                "固定資産税額": _yen_text(sum(item["固定資産税額"] for item in frame_parcels)),
+                "計算": f"基本引き取り料金（{len(frame_parcels)}筆・税込）",
                 "金額": _yen_text(_QUOTE_BASIC_FEE),
                 "_amount": _QUOTE_BASIC_FEE,
             }
@@ -2050,32 +2084,31 @@ def _quote_plan(rows: list[dict]) -> dict:
     extra_lines = []
     risk_lines = []
     for item in priced:
-        if item["ハザード判定"] != "通常":
-            amount = item["hazard_amount"]
+        if item["index"] not in frame_indexes:
+            amount, formula = _quote_extra_amount(item["固定資産税額"])
+            extra_lines.append(
+                {
+                    "地番": item["地番"],
+                    "ハザード判定": item["ハザード判定"],
+                    "固定資産税額": _yen_text(item["固定資産税額"]),
+                    "計算": formula,
+                    "金額": _yen_text(amount),
+                    "_amount": amount,
+                }
+            )
+        if item["risk_amount"] > 0:
+            area_m2 = item.get("面積_m2") or 0.0
             risk_lines.append(
                 {
                     "地番": item["地番"],
                     "ハザード判定": item["ハザード判定"],
                     "固定資産税額": _yen_text(item["固定資産税額"]),
-                    "計算": item["hazard_formula"],
-                    "金額": _yen_text(amount),
-                    "_amount": amount,
+                    "地積": f"{area_m2:,.1f}㎡" if area_m2 > 0 else "未入力",
+                    "計算": item["risk_formula"],
+                    "金額": _yen_text(item["risk_amount"]),
+                    "_amount": item["risk_amount"],
                 }
             )
-            continue
-        if item["index"] in frame_indexes:
-            continue
-        amount, formula = _quote_extra_amount(item["固定資産税額"])
-        extra_lines.append(
-            {
-                "地番": item["地番"],
-                "ハザード判定": item["ハザード判定"],
-                "固定資産税額": _yen_text(item["固定資産税額"]),
-                "計算": formula,
-                "金額": _yen_text(amount),
-                "_amount": amount,
-            }
-        )
     frame_subtotal = sum(line["_amount"] for line in frame_lines)
     extra_subtotal = sum(line["_amount"] for line in extra_lines)
     risk_subtotal = sum(line["_amount"] for line in risk_lines)
@@ -2151,7 +2184,7 @@ def _show_quote_table(lines: list[dict]) -> None:
 
 
 def _blank_quote_row() -> dict:
-    return {"地番": "", "固定資産税額": 0, "ハザード判定": "通常"}
+    return {"地番": "", "固定資産税額": 0, "ハザード判定": "通常", "面積_m2": 0.0}
 
 
 def _quote_tax_text(value: object) -> str:
@@ -2182,6 +2215,7 @@ def _quote_rows_from_widgets() -> list[dict]:
                 "地番": str(st.session_state.get(f"quote_chiban_{index}") or ""),
                 "固定資産税額": _quote_tax_value(st.session_state.get(f"quote_tax_{index}")),
                 "ハザード判定": _quote_zone(st.session_state.get(f"quote_zone_{index}")),
+                "面積_m2": _quote_area_m2(st.session_state.get(f"quote_area_{index}")),
             }
         )
         index += 1
@@ -2189,12 +2223,13 @@ def _quote_rows_from_widgets() -> list[dict]:
 
 
 def _write_quote_widgets(rows: list[dict]) -> None:
-    """入力欄を描く前に呼ぶ。各筆の税額を手入力できる状態にする。"""
+    """入力欄を描く前に呼ぶ。各筆の税額・面積を手入力できる状態にする。"""
     cleaned = [
         {
             "地番": str(row.get("地番") or ""),
             "固定資産税額": _quote_tax_value(row.get("固定資産税額")),
             "ハザード判定": _quote_zone(row.get("ハザード判定")),
+            "面積_m2": _quote_area_m2(row.get("面積_m2", row.get("地積"))),
         }
         for row in rows
     ] or [_blank_quote_row()]
@@ -2202,9 +2237,11 @@ def _write_quote_widgets(rows: list[dict]) -> None:
         st.session_state[f"quote_chiban_{index}"] = row["地番"]
         st.session_state[f"quote_tax_{index}"] = _quote_tax_text(row["固定資産税額"])
         st.session_state[f"quote_zone_{index}"] = row["ハザード判定"]
+        area = row["面積_m2"]
+        st.session_state[f"quote_area_{index}"] = f"{area:.1f}" if area > 0 else ""
     index = len(cleaned)
-    while f"quote_tax_{index}" in st.session_state:
-        for name in ("chiban", "tax", "zone"):
+    while f"quote_tax_{index}" in st.session_state or f"quote_area_{index}" in st.session_state:
+        for name in ("chiban", "tax", "zone", "area"):
             st.session_state.pop(f"quote_{name}_{index}", None)
         index += 1
     st.session_state.quote_table = cleaned
@@ -2224,16 +2261,20 @@ def _delete_quote_row(index: int) -> None:
 
 
 def _load_quote_from_report() -> None:
-    previous = {row["地番"]: row["固定資産税額"] for row in _quote_rows_from_widgets()}
+    previous_tax = {row["地番"]: row["固定資産税額"] for row in _quote_rows_from_widgets()}
+    previous_area = {row["地番"]: row.get("面積_m2") or 0.0 for row in _quote_rows_from_widgets()}
     loaded = []
     for record in st.session_state.get("last_report") or []:
         zone = _quote_zone(record["hazard"]["risk"]) if record.get("hazard") else "通常"
         chiban = f"{record.get('town') or ''} {record.get('chiban') or ''}".strip()
+        location = record.get("location") or {}
+        area_m2 = _quote_area_m2(location.get("area_m2") or previous_area.get(chiban) or 0)
         loaded.append(
             {
                 "地番": chiban,
-                "固定資産税額": previous.get(chiban, 0),
+                "固定資産税額": previous_tax.get(chiban, 0),
                 "ハザード判定": zone,
+                "面積_m2": area_m2,
             }
         )
     if loaded:
@@ -2244,10 +2285,11 @@ def _show_quote() -> None:
     st.markdown("---")
     st.subheader("💴 引き取り費用の見積")
     st.caption(
-        "各筆の固定資産税額（円）を入力してください。"
+        "各筆の固定資産税額（円）と地積（㎡）を入力してください。"
         "通常は、最大3筆かつ年間固定資産税の合計が1万円以下で基本料金30万円（税込）です。"
         "収まらない筆は税額の区分で加算します。"
-        "レッドは下限20万円×2.0、イエローは下限10万円×1.5です。"
+        "警戒区域（イエロー）は面積1,000㎡ごとに10万円、特別警戒区域（レッド）は1,000㎡ごとに20万円を、通常料金に加算します。"
+        "一部でも区域に入っていれば対象です。"
     )
     if "quote_table" not in st.session_state:
         st.session_state.quote_table = [_blank_quote_row()]
@@ -2257,6 +2299,10 @@ def _show_quote() -> None:
         st.session_state.setdefault(f"quote_zone_{index}", _quote_zone(row.get("ハザード判定")))
         tax_key = f"quote_tax_{index}"
         st.session_state[tax_key] = _quote_tax_text(st.session_state.get(tax_key, row.get("固定資産税額")))
+        area_key = f"quote_area_{index}"
+        if area_key not in st.session_state:
+            area = _quote_area_m2(row.get("面積_m2"))
+            st.session_state[area_key] = f"{area:.1f}" if area > 0 else ""
     if st.session_state.get("last_report"):
         st.button("判定結果の地番を見積へ入れる", on_click=_load_quote_from_report)
     edited_rows = []
@@ -2270,7 +2316,7 @@ def _show_quote() -> None:
                 key=f"quote_chiban_{index}",
                 placeholder="町名 地番",
             )
-            tax_column, zone_column = st.columns(2)
+            tax_column, zone_column, area_column = st.columns(3)
             tax = tax_column.text_input(
                 "固定資産税額（円）",
                 key=f"quote_tax_{index}",
@@ -2281,18 +2327,27 @@ def _show_quote() -> None:
                 ["通常", "イエロー", "レッド"],
                 key=f"quote_zone_{index}",
             )
+            area = area_column.text_input(
+                "地積（㎡）",
+                key=f"quote_area_{index}",
+                placeholder="1234.5",
+            )
             zone_name = _quote_zone(zone)
+            area_m2 = _quote_area_m2(area)
             if zone_name == "通常":
-                st.caption("通常の筆は、下の基本料金30万円、または4筆目以降の追加料金で計算します。")
+                st.caption("通常の筆は、下の基本料金30万円、または枠外の追加料金で計算します。")
             else:
-                amount, formula = _quote_amount(zone_name, _quote_tax_value(tax))
-                st.write(f"この筆の引き取り費用　**{_yen_text(amount)}**")
+                amount, formula = _quote_risk_amount(zone_name, area_m2)
+                st.write(f"この筆のリスク引受料　**{_yen_text(amount)}**（通常料金に加算）")
                 st.caption(formula)
+                if area_m2 <= 0:
+                    st.warning("地積が未入力のため、1,000㎡分で仮計算しています。登記の地積を入れてください。")
             edited_rows.append(
                 {
                     "地番": chiban,
                     "固定資産税額": _quote_tax_value(tax),
                     "ハザード判定": _quote_zone(zone),
+                    "面積_m2": area_m2,
                 }
             )
     st.session_state.quote_table = edited_rows or [_blank_quote_row()]
@@ -2318,17 +2373,18 @@ def _show_quote() -> None:
         else:
             st.write("基本枠に入る筆はありません。税額の合計が1万円を超える筆は、追加として計算しています。")
     with st.container(border=True):
-        st.markdown("**4筆目以降の追加内訳**")
+        st.markdown("**枠外の追加内訳**")
         if plan["extra_lines"]:
             _show_quote_table(plan["extra_lines"])
             st.write(f"追加の小計　**{_yen_text(plan['extra_subtotal'])}**")
         else:
             st.write("追加の筆はありません。")
     with st.container(border=True):
-        st.markdown("**リスク引き受け料（警戒区域）**")
+        st.markdown("**リスク引受料（警戒区域・特別警戒区域）**")
+        st.caption("イエローは1,000㎡ごとに10万円、レッドは1,000㎡ごとに20万円を通常料金に加算します。")
         if plan["risk_lines"]:
             _show_quote_table(plan["risk_lines"])
-            st.write(f"リスク引き受け料　**{_yen_text(plan['risk_subtotal'])}**")
+            st.write(f"リスク引受料　**{_yen_text(plan['risk_subtotal'])}**")
         else:
             st.write("警戒区域の筆はありません。")
 
