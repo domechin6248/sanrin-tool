@@ -829,7 +829,7 @@ def _parcel_queries(address: str, chiban: str) -> list[str]:
 
 
 # --- 手元の登記所備付地図データ（法務省）による地番検索 ---------------------------------
-# data/parcels/<市区町村コード>.csv.gz（所在,地番,緯度,経度,面積）を tools/build_parcel_index.py で作っている。
+# data/parcels/<市区町村コード>.pcl（町名ごとに圧縮した筆の一覧）と .towns.json を tools/build_parcel_index.py で作っている。
 # GEONEX が止まっていても動く。見つからないときだけ GEONEX に聞く。
 _PARCEL_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "data", "parcels")
 _KANJI_DIGITS = {"〇": 0, "一": 1, "二": 2, "三": 3, "四": 4, "五": 5, "六": 6, "七": 7, "八": 8, "九": 9}
@@ -888,42 +888,61 @@ def _parcel_cities() -> dict:
 
 
 @st.cache_data(show_spinner=False, max_entries=64)
-def _parcel_rows(city_code: str, name_key: str) -> dict:
-    """指定した所在の筆だけを集める。{地番キー: (緯度, 経度, 面積)}。"""
+def _parcel_rows(city_code: str, town: str) -> dict:
+    """指定した所在（町名）の筆だけを読み出す。{地番キー: (緯度, 経度, 面積, 外形の文字列)}。
+
+    data/parcels/<コード>.pcl は町名ごとに別々に圧縮してあり、.towns.json の位置から該当部分だけを読む。
+    """
     import csv
     import gzip
 
     found = {}
-    path = os.path.join(_PARCEL_DIR, f"{city_code}.csv.gz")
     try:
-        with gzip.open(path, "rt", encoding="utf-8", newline="") as handle:
-            reader = csv.reader(handle)
-            next(reader, None)
-            for row in reader:
-                if len(row) >= 5 and _name_key(row[0]) == name_key:
-                    found.setdefault(_chiban_key(row[1]), (float(row[2]), float(row[3]), float(row[4])))
-    except OSError:
+        span = _parcel_town_spans(city_code).get(town)
+        if not span:
+            return {}
+        with open(os.path.join(_PARCEL_DIR, f"{city_code}.pcl"), "rb") as handle:
+            handle.seek(span[0])
+            blob = handle.read(span[1])
+        text = gzip.decompress(blob).decode("utf-8")
+    except (OSError, ValueError):
         return {}
+    for row in csv.reader(text.splitlines()):
+        if len(row) >= 4:
+            found.setdefault(
+                _chiban_key(row[0]),
+                (float(row[1]), float(row[2]), float(row[3]), row[4] if len(row) > 4 else ""),
+            )
     return found
 
 
 @st.cache_data(show_spinner=False, max_entries=16)
-def _parcel_town_names(city_code: str) -> tuple:
-    import csv
-    import gzip
-
-    names = set()
-    path = os.path.join(_PARCEL_DIR, f"{city_code}.csv.gz")
+def _parcel_town_spans(city_code: str) -> dict:
+    """{町名: [開始位置, 長さ]}。"""
     try:
-        with gzip.open(path, "rt", encoding="utf-8", newline="") as handle:
-            reader = csv.reader(handle)
-            next(reader, None)
-            for row in reader:
-                if len(row) >= 5:
-                    names.add(row[0])
-    except OSError:
-        return ()
-    return tuple(sorted(names))
+        with open(os.path.join(_PARCEL_DIR, f"{city_code}.towns.json"), encoding="utf-8") as handle:
+            return json.load(handle)
+    except (OSError, ValueError):
+        return {}
+
+
+def _parcel_town_names(city_code: str) -> tuple:
+    return tuple(sorted(_parcel_town_spans(city_code)))
+
+
+def _decode_shape(lat: float, lon: float, shape: str) -> list | None:
+    """外形の文字列（代表点からの差、10万分の1度）を [[経度, 緯度], ...] に戻す。"""
+    numbers = shape.split()
+    if len(numbers) < 6 or len(numbers) % 2:
+        return None
+    try:
+        ring = [
+            [round(lon + int(numbers[i + 1]) / 1e5, 6), round(lat + int(numbers[i]) / 1e5, 6)]
+            for i in range(0, len(numbers), 2)
+        ]
+    except ValueError:
+        return None
+    return ring
 
 
 def _lookup_local_parcel(address: str, chiban: str) -> dict | None:
@@ -957,7 +976,7 @@ def _lookup_local_parcel(address: str, chiban: str) -> dict | None:
         return None
     hits = []
     for name in names:
-        hit = _parcel_rows(city_code, _name_key(name)).get(key)
+        hit = _parcel_rows(city_code, name).get(key)
         if hit:
             hits.append(hit)
     # 住所が曖昧（複数の所在に同じ地番）なら当てずっぽうにせず、見つからない扱いにする
@@ -969,7 +988,7 @@ def _lookup_local_parcel(address: str, chiban: str) -> dict | None:
         "lon": hit[1],
         "display_name": f"{address} {chiban}".strip(),
         "precision": "parcel",
-        "polygon": None,
+        "polygon": _decode_shape(hit[0], hit[1], hit[3]) if len(hit) > 3 else None,
         "area_m2": hit[2] if hit[2] > 0 else None,
         "source": "local",
     }
@@ -1090,12 +1109,20 @@ def _hazard_tile(layer_id: str, zoom: int, tile_x: int, tile_y: int) -> bytes | 
         ) from exc
 
 
-def _hazard_level_at(lat: float, lon: float, layer_id: str) -> str | None:
-    tile_x, tile_y, pixel_x, pixel_y = _tile_pixel(lat, lon, HAZARD_ZOOM)
-    tile = _hazard_tile(layer_id, HAZARD_ZOOM, tile_x, tile_y)
+@st.cache_resource(show_spinner=False, max_entries=128)
+def _hazard_image(layer_id: str, zoom: int, tile_x: int, tile_y: int):
+    """タイルを画像として読み込んで覚えておく（筆の内側を何十点も調べるため）。"""
+    tile = _hazard_tile(layer_id, zoom, tile_x, tile_y)
     if tile is None:
         return None
-    image = Image.open(io.BytesIO(tile)).convert("RGBA")
+    return Image.open(io.BytesIO(tile)).convert("RGBA")
+
+
+def _hazard_level_at(lat: float, lon: float, layer_id: str) -> str | None:
+    tile_x, tile_y, pixel_x, pixel_y = _tile_pixel(lat, lon, HAZARD_ZOOM)
+    image = _hazard_image(layer_id, HAZARD_ZOOM, tile_x, tile_y)
+    if image is None:
+        return None
     if image.size != (256, 256):
         scale_x = image.size[0] / 256
         scale_y = image.size[1] / 256
@@ -1105,13 +1132,37 @@ def _hazard_level_at(lat: float, lon: float, layer_id: str) -> str | None:
     return _classify_hazard_pixel(red, green, blue, alpha)
 
 
+def _point_in_ring(lon: float, lat: float, ring: list) -> bool:
+    inside = False
+    j = len(ring) - 1
+    for i in range(len(ring)):
+        xi, yi = ring[i][0], ring[i][1]
+        xj, yj = ring[j][0], ring[j][1]
+        if (yi > lat) != (yj > lat) and lon < (xj - xi) * (lat - yi) / (yj - yi) + xi:
+            inside = not inside
+        j = i
+    return inside
+
+
 def _hazard_sample_points(lat: float, lon: float, polygon: list | None) -> list[tuple[float, float]]:
+    """筆の中心、外形の頂点、外形の内側を格子状に拾った点を返す。筆の一部でも区域にかかれば拾うため。"""
     points = [(lat, lon)]
     if not polygon:
         return points
     step = max(1, len(polygon) // 24)
     for lon_value, lat_value, *_rest in polygon[::step]:
         points.append((float(lat_value), float(lon_value)))
+    lons = [float(point[0]) for point in polygon]
+    lats = [float(point[1]) for point in polygon]
+    # 区域図は約1m四方の画素なので、約3m間隔の格子（最大 40x40）で内側を調べる
+    cells_lat = min(40, max(2, int((max(lats) - min(lats)) / 3e-5)))
+    cells_lon = min(40, max(2, int((max(lons) - min(lons)) / 3e-5)))
+    for i in range(cells_lat + 1):
+        for j in range(cells_lon + 1):
+            sample_lat = min(lats) + (max(lats) - min(lats)) * i / cells_lat
+            sample_lon = min(lons) + (max(lons) - min(lons)) * j / cells_lon
+            if _point_in_ring(sample_lon, sample_lat, polygon):
+                points.append((sample_lat, sample_lon))
     return points
 
 

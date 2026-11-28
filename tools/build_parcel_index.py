@@ -5,8 +5,9 @@
     python3 tools/build_parcel_index.py 46215-3403-2026.zip  出力先ディレクトリ
 
 入力: G空間情報センターの市町村単位ZIP（中に 46215-3403-NN.zip と search-list.csv）
-出力: <市区町村コード>.csv.gz
-      列: 所在(大字・丁目・小字), 地番, 緯度, 経度, 面積(㎡)
+出力: <市区町村コード>.pcl と .towns.json（町名ごとに読み出せる形式。write_index を参照）
+      各町のCSVの列: 地番, 緯度, 経度, 面積(㎡), 外形
+          外形 = 頂点の（緯度, 経度）を、代表点からの差（10万分の1度）の整数で並べた文字列
 
 ・公共座標系（1系〜）の図面だけ位置を出せる。任意座標系（公図など）は位置が無いので除外。
 ・面積は図面上の座標から計算した概算値（登記簿の地積ではない）。
@@ -234,9 +235,56 @@ def parse_map_xml(fp, zone):
         if rep is None:
             continue
         lat, lon = plane_to_latlon(rep[0], rep[1], zone)
+        lat, lon = round(lat, 6), round(lon, 6)
         name = p["oaza"] + p["chome"] + p["koaza"]
-        out.append((name, p["chiban"], round(lat, 6), round(lon, 6), round(area, 1)))
+        out.append((name, p["chiban"], lat, lon, round(area, 1), _shape(pts, zone, lat, lon)))
     return out
+
+
+def _rdp(points, tol):
+    """頂点の間引き（Ramer-Douglas-Peucker）。points=[(x,y),...]（m単位の平面座標）。"""
+    if len(points) < 4:
+        return points
+    keep = [False] * len(points)
+    keep[0] = keep[-1] = True
+    stack = [(0, len(points) - 1)]
+    while stack:
+        i, j = stack.pop()
+        x1, y1 = points[i]
+        x2, y2 = points[j]
+        dx, dy = x2 - x1, y2 - y1
+        norm = math.hypot(dx, dy)
+        far, far_d = -1, 0.0
+        for k in range(i + 1, j):
+            x0, y0 = points[k]
+            d = abs(dy * (x0 - x1) - dx * (y0 - y1)) / norm if norm else math.hypot(x0 - x1, y0 - y1)
+            if d > far_d:
+                far, far_d = k, d
+        if far_d > tol:
+            keep[far] = True
+            stack.append((i, far))
+            stack.append((far, j))
+    return [pt for pt, flag in zip(points, keep) if flag]
+
+
+def _shape(pts, zone, base_lat, base_lon):
+    """外形の頂点を、代表点からの差（10万分の1度＝約1m）の整数列にして文字列で返す。
+
+    頂点は0.4m以内の誤差で間引く。区域図（約1m四方）より細かい精度は要らないため。
+    """
+    if len(pts) > 1 and pts[0] == pts[-1]:
+        pts = pts[:-1]
+    pts = _rdp(list(pts) + [pts[0]], 0.4)[:-1]
+    parts = []
+    last = None
+    for x, y in pts:
+        la, lo = plane_to_latlon(x, y, zone)
+        cell = (round(la * 1e5) - round(base_lat * 1e5), round(lo * 1e5) - round(base_lon * 1e5))
+        if cell == last:
+            continue
+        last = cell
+        parts.append(f"{cell[0]} {cell[1]}")
+    return " ".join(parts)
 
 
 def _t(el, name):
@@ -252,6 +300,51 @@ def _header(fp_bytes):
     name = re.search(r"<地図名>(.*?)</地図名>", head)
     city = re.search(r"<市区町村名>(.*?)</市区町村名>", head)
     return (m.group(1) if m else ""), (name.group(1) if name else ""), (city.group(1) if city else "")
+
+
+def write_index(rows, out_dir, city_code):
+    """筆の一覧を、町名ごとに別々にgzip圧縮して1つのファイルに並べる。
+
+    <市区町村コード>.pcl        町名ごとのgzip（CSV: 地番,緯度,経度,面積,外形）を連結したもの
+    <市区町村コード>.towns.json  {町名: [開始位置, 長さ]}。調べたい町名の部分だけを読み出せる
+    """
+    import json
+    from collections import defaultdict
+
+    out_dir = Path(out_dir)
+    by_town = defaultdict(list)
+    for name, chiban, lat, lon, area, shape in rows:
+        by_town[name].append((chiban, lat, lon, area, shape))
+    path = out_dir / f"{city_code}.pcl"
+    towns = {}
+    with open(path, "wb") as f:
+        for name in sorted(by_town):
+            buf = io.StringIO()
+            csv.writer(buf, lineterminator="\n").writerows(by_town[name])
+            blob = gzip.compress(buf.getvalue().encode("utf-8"), 9, mtime=0)
+            towns[name] = [f.tell(), len(blob)]
+            f.write(blob)
+    (out_dir / f"{city_code}.towns.json").write_text(
+        json.dumps(towns, ensure_ascii=False, separators=(",", ":")), encoding="utf-8"
+    )
+    return path
+
+
+def repack(csv_gz_path, out_dir):
+    """旧形式（<コード>.csv.gz）を新形式に変換する。"""
+    out_dir = Path(out_dir)
+    out_dir.mkdir(parents=True, exist_ok=True)
+    code = Path(csv_gz_path).name[:5]
+    rows = []
+    with gzip.open(csv_gz_path, "rt", encoding="utf-8", newline="") as f:
+        reader = csv.reader(f)
+        next(reader, None)
+        for r in reader:
+            rows.append((r[0], r[1], r[2], r[3], r[4], r[5] if len(r) > 5 else ""))
+    name_file = Path(csv_gz_path).with_name(f"{code}.name")
+    if name_file.exists():
+        (out_dir / f"{code}.name").write_text(name_file.read_text(encoding="utf-8"), encoding="utf-8")
+    return write_index(rows, out_dir, code)
 
 
 def _work(args):
@@ -297,7 +390,7 @@ def convert(zip_path, out_dir, workers=4):
             skipped += 1
             continue
         areas = area_by_file.get(n, set())
-        for name, chiban, lat, lon, area in res:
+        for name, chiban, lat, lon, area, shape in res:
             if chiban.startswith("地区外"):
                 continue
             if not name:
@@ -307,16 +400,15 @@ def convert(zip_path, out_dir, workers=4):
                     name = name[len(city_name):]
                 if not name:
                     continue
-            rows.append((name, chiban, lat, lon, area))
-    path = out_dir / f"{city_code}.csv.gz"
-    with gzip.open(path, "wt", encoding="utf-8", newline="") as f:
-        w = csv.writer(f)
-        w.writerow(["所在", "地番", "緯度", "経度", "面積"])
-        w.writerows(rows)
+            rows.append((name, chiban, lat, lon, area, shape))
+    path = write_index(rows, out_dir, city_code)
     (out_dir / f"{city_code}.name").write_text(city_name, encoding="utf-8")
     return path, len(rows), skipped
 
 
 if __name__ == "__main__":
+    if sys.argv[1].endswith(".csv.gz"):
+        print(repack(sys.argv[1], sys.argv[2]))
+        sys.exit(0)
     p, n, sk = convert(sys.argv[1], sys.argv[2])
     print(f"{p}: {n} 筆 / 位置を出せず除外した図面（任意座標系）{sk}枚")
