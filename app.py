@@ -828,6 +828,146 @@ def _parcel_queries(address: str, chiban: str) -> list[str]:
     return queries
 
 
+# --- 手元の登記所備付地図データ（法務省）による地番検索 ---------------------------------
+# data/parcels/<市区町村コード>.csv.gz（所在,地番,緯度,経度,面積）を tools/build_parcel_index.py で作っている。
+# GEONEX が止まっていても動く。見つからないときだけ GEONEX に聞く。
+_PARCEL_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "data", "parcels")
+_KANJI_DIGITS = {"〇": 0, "一": 1, "二": 2, "三": 3, "四": 4, "五": 5, "六": 6, "七": 7, "八": 8, "九": 9}
+
+
+def _kanji_to_int(text: str) -> int | None:
+    if not text:
+        return None
+    if all(ch in _KANJI_DIGITS for ch in text):
+        return int("".join(str(_KANJI_DIGITS[ch]) for ch in text))
+    total = 0
+    current = 0
+    for ch in text:
+        if ch == "十":
+            total += (current or 1) * 10
+            current = 0
+        elif ch in _KANJI_DIGITS:
+            current = _KANJI_DIGITS[ch]
+        else:
+            return None
+    return total + current
+
+
+def _name_key(text: str) -> str:
+    """所在の表記ゆれ（全角半角・「四丁目」と「4丁目」・ヶ/ケ）をそろえる。"""
+    flat = unicodedata.normalize("NFKC", text or "")
+    flat = re.sub(r"\s+", "", flat).replace("ヶ", "ケ").replace("ヵ", "カ")
+    flat = re.sub(
+        r"([〇一二三四五六七八九十]+)丁目",
+        lambda m: f"{_kanji_to_int(m.group(1))}丁目" if _kanji_to_int(m.group(1)) is not None else m.group(0),
+        flat,
+    )
+    return flat
+
+
+def _chiban_key(chiban: str) -> str:
+    flat = unicodedata.normalize("NFKC", _normalize_chiban(chiban or ""))
+    flat = re.sub(r"\s+", "", flat)
+    return flat.replace("番地", "").replace("番", "-").replace("の", "-").strip("-")
+
+
+@st.cache_data(show_spinner=False)
+def _parcel_cities() -> dict:
+    """{市区町村名: 市区町村コード} を、data/parcels の .name ファイルから作る。"""
+    cities = {}
+    try:
+        for file_name in os.listdir(_PARCEL_DIR):
+            if file_name.endswith(".name"):
+                with open(os.path.join(_PARCEL_DIR, file_name), encoding="utf-8") as handle:
+                    name = handle.read().strip()
+                if name:
+                    cities[name] = file_name[:-5]
+    except OSError:
+        pass
+    return cities
+
+
+@st.cache_data(show_spinner=False, max_entries=64)
+def _parcel_rows(city_code: str, name_key: str) -> dict:
+    """指定した所在の筆だけを集める。{地番キー: (緯度, 経度, 面積)}。"""
+    import csv
+    import gzip
+
+    found = {}
+    path = os.path.join(_PARCEL_DIR, f"{city_code}.csv.gz")
+    try:
+        with gzip.open(path, "rt", encoding="utf-8", newline="") as handle:
+            reader = csv.reader(handle)
+            next(reader, None)
+            for row in reader:
+                if len(row) >= 5 and _name_key(row[0]) == name_key:
+                    found.setdefault(_chiban_key(row[1]), (float(row[2]), float(row[3]), float(row[4])))
+    except OSError:
+        return {}
+    return found
+
+
+@st.cache_data(show_spinner=False, max_entries=16)
+def _parcel_town_names(city_code: str) -> tuple:
+    import csv
+    import gzip
+
+    names = set()
+    path = os.path.join(_PARCEL_DIR, f"{city_code}.csv.gz")
+    try:
+        with gzip.open(path, "rt", encoding="utf-8", newline="") as handle:
+            reader = csv.reader(handle)
+            next(reader, None)
+            for row in reader:
+                if len(row) >= 5:
+                    names.add(row[0])
+    except OSError:
+        return ()
+    return tuple(sorted(names))
+
+
+def _lookup_local_parcel(address: str, chiban: str) -> dict | None:
+    """手元の備付地図データから地番の位置を探す。無ければ None。"""
+    flat = _name_key(address)
+    city_code = ""
+    rest = ""
+    for city_name, code in sorted(_parcel_cities().items(), key=lambda item: -len(item[0])):
+        index = flat.find(_name_key(city_name))
+        if index >= 0:
+            city_code = code
+            rest = flat[index + len(_name_key(city_name)) :]
+            break
+    if not city_code or not rest:
+        return None
+    all_names = _parcel_town_names(city_code)
+    names = [name for name in all_names if _name_key(name) == rest]
+    exact_name = bool(names)
+    if not names:
+        # 所在が「樋脇町塔之原○○」のように住所より長いとき
+        names = [name for name in all_names if _name_key(name).startswith(rest)]
+    key = _chiban_key(chiban)
+    if not key:
+        return None
+    hits = []
+    for name in names:
+        hit = _parcel_rows(city_code, _name_key(name)).get(key)
+        if hit:
+            hits.append(hit)
+    # 住所が曖昧（複数の所在に同じ地番）なら当てずっぽうにせず、見つからない扱いにする
+    if not hits or (not exact_name and len(hits) != 1):
+        return None
+    hit = hits[0]
+    return {
+        "lat": hit[0],
+        "lon": hit[1],
+        "display_name": f"{address} {chiban}".strip(),
+        "precision": "parcel",
+        "polygon": None,
+        "area_m2": hit[2] if hit[2] > 0 else None,
+        "source": "local",
+    }
+
+
 @st.cache_data(show_spinner=False, ttl=60 * 60 * 24)
 def geocode_address(address: str, chiban: str) -> dict:
     """住所と地番から、筆の内側の中心座標を返す。枝番が無ければ親の筆、それも無ければ町名の代表点。"""
@@ -852,6 +992,11 @@ def geocode_address(address: str, chiban: str) -> dict:
             nearby = nearby or parcel
         return exact, nearby
 
+    for value in search_chibans:
+        local = _lookup_local_parcel(address, value)
+        if local is not None:
+            return local
+
     nearby = None
     for value in search_chibans:
         exact, fallback = find_exact(value)
@@ -860,6 +1005,11 @@ def geocode_address(address: str, chiban: str) -> dict:
         nearby = nearby or fallback
 
     for stem in _chiban_stems(normalized or original):
+        local = _lookup_local_parcel(address, stem)
+        if local is not None:
+            parent = dict(local)
+            parent["precision"] = "parent"
+            return parent
         exact, _fallback = find_exact(stem)
         if exact is None:
             continue
@@ -1756,7 +1906,8 @@ st.title("🌲 ハザード自動判定ツール")
 if not _geonex_online():
     st.warning(
         "地番の位置を調べる外部サービス（GEONEX）に、いまつながりません。"
-        "地番の位置は、町の代表点などの近似になり、警戒区域の判定がずれることがあります。"
+        "手元の登記所備付地図データに載っている地番は、これまでどおり正確に判定できます。"
+        "載っていない地番は、町の代表点などの近似になり、警戒区域の判定がずれることがあります。"
         "結果に「位置が特定できません」と出た筆は、「位置を指定して判定し直す」で、"
         "MAPPLEなどで確かめた位置を入れてください。しばらくしてから、もう一度お試しください。"
     )
@@ -2614,6 +2765,11 @@ def _show_report(records: list[dict]) -> None:
                 st.caption("位置情報: 指定された位置")
             elif precision in ("town", "banchi"):
                 st.caption("位置情報: 国土地理院 住所検索")
+            elif location.get("source") == "local":
+                st.caption(
+                    "位置情報: 「登記所備付データ」（法務省）（https://www.geospatial.jp/ckan/organization/moj-46kagoshima）"
+                    "を加工して作成（筆の代表点と面積を計算したもの）"
+                )
             else:
                 st.caption("位置情報: 登記所備付地図データ（法務省、G空間情報センター提供）")
     else:
