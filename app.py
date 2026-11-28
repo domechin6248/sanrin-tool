@@ -856,7 +856,7 @@ def _kanji_to_int(text: str) -> int | None:
 def _name_key(text: str) -> str:
     """所在の表記ゆれ（全角半角・「四丁目」と「4丁目」・ヶ/ケ）をそろえる。"""
     flat = unicodedata.normalize("NFKC", text or "")
-    flat = re.sub(r"\s+", "", flat).replace("ヶ", "ケ").replace("ヵ", "カ")
+    flat = re.sub(r"\s+", "", flat).replace("ヶ", "ケ").replace("ヵ", "カ").replace("大字", "")
     flat = re.sub(
         r"([〇一二三四五六七八九十]+)丁目",
         lambda m: f"{_kanji_to_int(m.group(1))}丁目" if _kanji_to_int(m.group(1)) is not None else m.group(0),
@@ -931,11 +931,18 @@ def _lookup_local_parcel(address: str, chiban: str) -> dict | None:
     flat = _name_key(address)
     city_code = ""
     rest = ""
-    for city_name, code in sorted(_parcel_cities().items(), key=lambda item: -len(item[0])):
-        index = flat.find(_name_key(city_name))
+    variants = []
+    for city_name, code in _parcel_cities().items():
+        key = _name_key(city_name)
+        variants.append((key, code))
+        short = re.sub(r"^.+?郡", "", key)  # 「薩摩郡さつま町」→「さつま町」（住所に郡が無い場合）
+        if short and short != key:
+            variants.append((short, code))
+    for key, code in sorted(variants, key=lambda item: -len(item[0])):
+        index = flat.find(key)
         if index >= 0:
             city_code = code
-            rest = flat[index + len(_name_key(city_name)) :]
+            rest = flat[index + len(key) :]
             break
     if not city_code or not rest:
         return None
