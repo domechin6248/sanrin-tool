@@ -412,7 +412,25 @@ def _town_label(name: str, readings: dict[str, str]) -> str:
     return f"{name}（{reading}）"
 
 
+@st.cache_data(show_spinner=False, ttl=120)
+def _geonex_online() -> bool:
+    """GEONEXに今つながるか。つながらないときは、2分間は問い合わせを止めて、待ち時間を減らす。"""
+    request = urllib.request.Request(
+        f"{GEONEX_API_URL}/cascade/prefectures",
+        headers={"User-Agent": USER_AGENT, "X-Geonex-Api-Key": GEONEX_API_KEY},
+    )
+    try:
+        with urllib.request.urlopen(request, timeout=4):
+            return True
+    except urllib.error.HTTPError:
+        return True  # サーバーは応答している
+    except (urllib.error.URLError, TimeoutError, OSError):
+        return False
+
+
 def _fetch_geonex_api(path: str):
+    if not _geonex_online():
+        return None
     request = urllib.request.Request(
         f"{GEONEX_API_URL}{path}",
         headers={
@@ -422,9 +440,10 @@ def _fetch_geonex_api(path: str):
         },
     )
     try:
-        with urllib.request.urlopen(request, timeout=20) as response:
+        with urllib.request.urlopen(request, timeout=10) as response:
             return json.loads(response.read().decode("utf-8"))
     except (urllib.error.URLError, TimeoutError, json.JSONDecodeError, UnicodeError):
+        _geonex_online.clear()  # 次の問い合わせで、つながるかをもう一度確かめる
         return None
 
 
@@ -643,6 +662,8 @@ def _choose_candidate(query: str, candidates: list[dict]) -> dict:
 
 def _lookup_parcel(query: str) -> dict | None:
     """登記所備付地図から地番の位置を探す。見つからなければ None。"""
+    if not _geonex_online():
+        return None
     url = f"{GEONEX_LOOKUP_URL}?{urllib.parse.urlencode({'q': query})}"
     try:
         payload = _fetch_json(url)
@@ -1732,6 +1753,13 @@ if _shared_places is not None:
     st.stop()
 
 st.title("🌲 ハザード自動判定ツール")
+if not _geonex_online():
+    st.warning(
+        "地番の位置を調べる外部サービス（GEONEX）に、いまつながりません。"
+        "地番の位置は、町の代表点などの近似になり、警戒区域の判定がずれることがあります。"
+        "結果に「位置が特定できません」と出た筆は、「位置を指定して判定し直す」で、"
+        "MAPPLEなどで確かめた位置を入れてください。しばらくしてから、もう一度お試しください。"
+    )
 st.write("住所と地番を入力して、一次スクリーニング（災害リスク判定）を行います。")
 st.text_input(
     "受付番号（任意）",
