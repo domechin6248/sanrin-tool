@@ -312,6 +312,13 @@ def write_index(rows, out_dir, city_code):
     from collections import defaultdict
 
     out_dir = Path(out_dir)
+    # 公共座標系と書かれていても座標が仮の値の図面があり、位置が遠く離れてしまう。
+    # 市区町村の中央値から 1 度（約110km）以上離れた筆は、位置が信用できないので除く。
+    if rows:
+        lats = sorted(float(r[2]) for r in rows)
+        lons = sorted(float(r[3]) for r in rows)
+        mid_lat, mid_lon = lats[len(lats) // 2], lons[len(lons) // 2]
+        rows = [r for r in rows if abs(float(r[2]) - mid_lat) < 1.0 and abs(float(r[3]) - mid_lon) < 1.0]
     by_town = defaultdict(list)
     for name, chiban, lat, lon, area, shape in rows:
         by_town[name].append((chiban, lat, lon, area, shape))
