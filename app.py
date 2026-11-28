@@ -884,9 +884,11 @@ def _classify_hazard_pixel(red: int, green: int, blue: int, alpha: int) -> str |
     """塗りつぶされた区域だけを見る。薄い縁や透明は区域外。"""
     if alpha < 160:
         return None
-    if red >= 180 and green <= 160 and red > green + 40:
+    # 特別警戒区域: 急傾斜地は赤(250,40,0)、土石流は暗い赤(165,0,33)なので、赤みが強ければ拾う。
+    if red >= 140 and green <= 160 and red > green + 40:
         return "red"
-    if red >= 180 and green >= 170:
+    # 警戒区域: 黄(250,230,0)・土石流の黄土色(230,200,50)など。白い文字などは青みで除く。
+    if red >= 180 and green >= 170 and blue <= 150:
         return "yellow"
     return None
 
@@ -2289,7 +2291,39 @@ def _load_quote_from_report() -> None:
         _write_quote_widgets(loaded)
 
 
+def _sync_quote_with_report() -> None:
+    """判定をやり直したとき、見積に入っている筆のハザード判定と面積を、最新の結果に合わせる。"""
+    rows = _quote_rows_from_widgets()
+    if not rows:
+        return
+    latest = {}
+    for record in st.session_state.get("last_report") or []:
+        label = f"{record.get('town') or ''} {record.get('chiban') or ''}".strip()
+        hazard = record.get("hazard")
+        if hazard:
+            location = record.get("location") or {}
+            latest[label] = (_quote_zone(hazard["risk"]), _quote_area_m2(location.get("area_m2")))
+    for row in rows:
+        if row["地番"] in latest:
+            zone, area = latest[row["地番"]]
+            row["ハザード判定"] = zone
+            if area > 0:
+                row["面積_m2"] = area
+    _write_quote_widgets(rows)
+
+
+def _unjudged_labels() -> list[str]:
+    """位置が特定できず、警戒区域を判定できていない筆（見積では「通常」になっている）。"""
+    labels = []
+    for record in st.session_state.get("last_report") or []:
+        if record.get("hazard") is None and not record.get("error"):
+            labels.append(f"{record.get('town') or ''} {record.get('chiban') or ''}".strip())
+    return labels
+
+
 def _show_quote() -> None:
+    if st.session_state.pop("quote_resync", False):
+        _sync_quote_with_report()
     st.markdown("---")
     st.subheader("💴 引き取り費用の見積")
     st.caption(
@@ -2313,6 +2347,15 @@ def _show_quote() -> None:
             st.session_state[area_key] = f"{area:.1f}" if area > 0 else ""
     if st.session_state.get("last_report"):
         st.button("判定結果の地番を見積へ入れる", on_click=_load_quote_from_report)
+        quote_labels = {row["地番"] for row in _quote_rows_from_widgets()}
+        unjudged = [label for label in _unjudged_labels() if label in quote_labels]
+        if unjudged:
+            st.warning(
+                "位置が特定できず、警戒区域を判定できていない筆があります："
+                + "、".join(unjudged)
+                + "。いまは「通常」で計算しています。上の「位置を指定して判定し直す」を使うか、"
+                "ハザード判定を手で選んでください。"
+            )
     edited_rows = []
     for index, _row in enumerate(st.session_state.quote_table):
         with st.container(border=True):
@@ -2474,6 +2517,7 @@ def _show_manual_locations(records: list[dict]) -> None:
         st.session_state.manual_location_problems = problems
     if changed:
         st.session_state.last_report = records
+        st.session_state.quote_resync = True
     if changed or problems:
         st.rerun()
 
