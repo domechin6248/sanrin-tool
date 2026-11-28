@@ -238,12 +238,18 @@ def _address_cities(pref_code: str, pref_name: str) -> list[dict]:
 
 
 def _town_names_from_rows(rows: list) -> list[str]:
+    """町名（大字・町）の一覧を作る。
+
+    住所データに大字・町の行がある場合は、小字だけの行（甑島の「阿母」「芦浜」など）を除く。
+    """
+    dicts = [item for item in rows if isinstance(item, dict)]
+    has_town_rows = any(item.get("name") or item.get("oaza_cho") for item in dicts)
     names = []
     seen = set()
-    for item in rows:
-        if not isinstance(item, dict):
-            continue
-        name = (item.get("name") or item.get("oaza_cho") or item.get("koaza") or "").strip()
+    for item in dicts:
+        name = (item.get("name") or item.get("oaza_cho") or "").strip()
+        if not name and not has_town_rows:
+            name = (item.get("koaza") or "").strip()
         if not name or name == "（地区なし）" or name in seen:
             continue
         seen.add(name)
@@ -253,6 +259,7 @@ def _town_names_from_rows(rows: list) -> list[str]:
 
 @st.cache_data(show_spinner=False, ttl=60 * 60 * 24)
 def _geolonia_towns(prefecture_name: str, city_name: str) -> list[str]:
+    """住所データから町名（大字・町）の一覧を取る。小字だけの行は含めない。"""
     path = f"{urllib.parse.quote(prefecture_name)}/{urllib.parse.quote(city_name)}.json"
     try:
         payload = _read_json(f"{GEOLONIA_TOWN_URL}/{path}")
@@ -266,6 +273,7 @@ def _geolonia_towns(prefecture_name: str, city_name: str) -> list[str]:
 
 @st.cache_data(show_spinner=False, ttl=60 * 60 * 24)
 def _address_towns(city_code: str, prefecture_name: str, city_name: str) -> list[str]:
+    """町名の一覧。geonex が使えないときは住所データ（大字・町のみ）で代用する。"""
     payload = _fetch_geonex_api(f"/cascade/oaza?city_code={urllib.parse.quote(city_code)}")
     names = _town_names_from_rows(payload.get("oaza") or []) if isinstance(payload, dict) else []
     if not names:
