@@ -871,7 +871,7 @@ def _chiban_key(chiban: str) -> str:
     return flat.replace("番地", "").replace("番", "-").replace("の", "-").strip("-")
 
 
-@st.cache_data(show_spinner=False)
+@st.cache_data(show_spinner=False, ttl=60 * 60)
 def _parcel_cities() -> dict:
     """{市区町村名: 市区町村コード} を、data/parcels の .name ファイルから作る。"""
     cities = {}
@@ -887,7 +887,7 @@ def _parcel_cities() -> dict:
     return cities
 
 
-@st.cache_data(show_spinner=False, max_entries=64)
+@st.cache_data(show_spinner=False, max_entries=64, ttl=60 * 60)
 def _parcel_rows(city_code: str, town: str) -> dict:
     """指定した所在（町名）の筆だけを読み出す。{地番キー: (緯度, 経度, 面積, 外形の文字列)}。
 
@@ -916,7 +916,7 @@ def _parcel_rows(city_code: str, town: str) -> dict:
     return found
 
 
-@st.cache_data(show_spinner=False, max_entries=16)
+@st.cache_data(show_spinner=False, max_entries=16, ttl=60 * 60)
 def _parcel_town_spans(city_code: str) -> dict:
     """{町名: [開始位置, 長さ]}。"""
     try:
@@ -994,9 +994,41 @@ def _lookup_local_parcel(address: str, chiban: str) -> dict | None:
     }
 
 
-@st.cache_data(show_spinner=False, ttl=60 * 60 * 24)
 def geocode_address(address: str, chiban: str) -> dict:
-    """住所と地番から、筆の内側の中心座標を返す。枝番が無ければ親の筆、それも無ければ町名の代表点。"""
+    """住所と地番から、筆の内側の中心座標を返す。枝番が無ければ親の筆、それも無ければ町名の代表点。
+
+    手元の備付地図データは、毎回その場で調べる（記憶しない）。外部サービスに聞く部分だけ記憶する。
+    こうしておくと、データや判定を直したあと、古い結果が残らない。
+    """
+    address = address.strip()
+    original = chiban.strip()
+    normalized = _normalize_chiban(original)
+    search_chibans = []
+    for candidate in (original, normalized):
+        if candidate and candidate not in search_chibans:
+            search_chibans.append(candidate)
+
+    for value in search_chibans:
+        local = _lookup_local_parcel(address, value)
+        if local is not None:
+            return local
+
+    remote = _geocode_address_remote(address, chiban)
+    if remote["precision"] in ("parcel", "parent"):
+        return remote
+    for stem in _chiban_stems(normalized or original):
+        local = _lookup_local_parcel(address, stem)
+        if local is not None:
+            parent = dict(local)
+            parent["precision"] = "parent"
+            return parent
+    return remote
+
+
+# 外部サービスに聞いた結果の記憶は30分だけにする。つながらなかったときの近似の結果を、長く残さないため。
+@st.cache_data(show_spinner=False, ttl=60 * 30)
+def _geocode_address_remote(address: str, chiban: str) -> dict:
+    """手元のデータに無い地番を、GEONEX・国土地理院で探す。"""
     address = address.strip()
     original = chiban.strip()
     normalized = _normalize_chiban(original)
@@ -1018,11 +1050,6 @@ def geocode_address(address: str, chiban: str) -> dict:
             nearby = nearby or parcel
         return exact, nearby
 
-    for value in search_chibans:
-        local = _lookup_local_parcel(address, value)
-        if local is not None:
-            return local
-
     nearby = None
     for value in search_chibans:
         exact, fallback = find_exact(value)
@@ -1031,11 +1058,6 @@ def geocode_address(address: str, chiban: str) -> dict:
         nearby = nearby or fallback
 
     for stem in _chiban_stems(normalized or original):
-        local = _lookup_local_parcel(address, stem)
-        if local is not None:
-            parent = dict(local)
-            parent["precision"] = "parent"
-            return parent
         exact, _fallback = find_exact(stem)
         if exact is None:
             continue
