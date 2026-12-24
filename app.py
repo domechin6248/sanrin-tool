@@ -1832,6 +1832,44 @@ def _share_page_url(token: str) -> str:
     return f"{_app_base_url()}?p={token}"
 
 
+_SHORTENERS = (
+    "https://is.gd/create.php?format=simple&url={url}",
+    "https://tinyurl.com/api-create.php?url={url}",
+)
+
+
+def _shorten_url(long_url: str) -> str | None:
+    """長いURLを短縮URLにする（is.gd、だめなら TinyURL）。できなかったときは None。"""
+    quoted = urllib.parse.quote(long_url, safe="")
+    for template in _SHORTENERS:
+        request = urllib.request.Request(template.format(url=quoted), headers={"User-Agent": USER_AGENT})
+        try:
+            with urllib.request.urlopen(request, timeout=8) as response:
+                text = response.read(512).decode("utf-8", errors="replace").strip()
+        except (urllib.error.URLError, TimeoutError, OSError, ValueError):
+            continue
+        if re.fullmatch(r"https://[A-Za-z0-9./_\-]{8,60}", text):
+            return text
+    return None
+
+
+def _short_share_url(long_url: str) -> str:
+    """共有用のURLを短くして返す。同じURLは覚えておき、短縮できなければ元のURLを返す。
+
+    手元（localhost）で動かしているときは、外から開けないURLなので短縮しない。
+    """
+    host = urllib.parse.urlparse(long_url).hostname or ""
+    if host in ("localhost", "127.0.0.1"):
+        return long_url
+    cache = st.session_state.setdefault("short_urls", {})
+    if long_url not in cache:
+        short = _shorten_url(long_url)
+        if short is None:
+            return long_url  # 失敗は覚えず、次の操作でもう一度試す
+        cache[long_url] = short
+    return cache[long_url]
+
+
 def _render_share_map(items: list[dict], state_key: str) -> None:
     """すべての筆を一つの航空写真に載せ、拡大・縮小と移動ができるようにする。"""
     choice = "全体を表示"
@@ -1995,7 +2033,10 @@ def _show_share(records: list[dict]) -> None:
     st.caption("リンクは一つです。複数の筆があっても、同じ地図にピンが並びます。")
     shown = _display_items(items, include_judgment)
     _render_share_map(shown, "share_place")
-    map_url = _share_page_url(_encode_places(items, include_judgment))
+    long_url = _share_page_url(_encode_places(items, include_judgment))
+    map_url = _short_share_url(long_url)
+    if map_url == long_url and urllib.parse.urlparse(long_url).hostname not in ("localhost", "127.0.0.1"):
+        st.caption("短縮URLを作れなかったため、長いURLのままです。しばらくしてから、もう一度お試しください。")
     st.link_button("この地図を開いて確認", map_url)
     st.code(_share_message(items, _missed_labels(records), include_judgment, map_url), language=None)
     st.caption("上の文面をコピーして送ると、受け取った人も同じ地図を開けます。")
