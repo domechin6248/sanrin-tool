@@ -1,4 +1,5 @@
 import base64
+import html
 import io
 import json
 import math
@@ -570,6 +571,35 @@ def _risk_colors(risk: str) -> tuple[list[int], list[int]]:
     return fill, [255, 255, 255, 255]
 
 
+# ピンにカーソルを合わせたときの吹き出し。長い名前は折り返して、画面の外に出ないようにする。
+_MAP_TOOLTIP = {
+    "html": (
+        '<div style="font-weight:bold;">{name}</div>'
+        '<div>{detail}</div>'
+        '<div style="color:#ddd;font-size:12px;">{note}</div>'
+    ),
+    "style": {
+        "whiteSpace": "normal",
+        "wordBreak": "break-all",
+        "maxWidth": "min(280px, 70vw)",
+        "fontSize": "14px",
+        "lineHeight": "1.5",
+        "padding": "8px 10px",
+        "backgroundColor": "rgba(30, 30, 30, 0.92)",
+        "color": "#ffffff",
+    },
+}
+
+
+def _tip_fields(name: str, detail: str = "", note: str = "") -> dict:
+    """吹き出しに出す3つの欄。HTMLとして扱われるため、入力された文字は無害にしてから渡す。"""
+    return {
+        "name": html.escape(name or ""),
+        "detail": html.escape(detail or ""),
+        "note": html.escape(note or ""),
+    }
+
+
 def _render_location_map(features: list[dict]) -> None:
     polygons = []
     points = []
@@ -585,7 +615,7 @@ def _render_location_map(features: list[dict]) -> None:
             {
                 "position": [lon, lat],
                 "fill": [fill[0], fill[1], fill[2], 255],
-                "label": feature.get("label") or "",
+                **_tip_fields(feature.get("name") or feature.get("label") or "", feature.get("detail") or "", feature.get("note") or ""),
             }
         )
         polygon = feature.get("polygon")
@@ -595,7 +625,14 @@ def _render_location_map(features: list[dict]) -> None:
         for point in ring:
             lons.append(float(point[0]))
             lats.append(float(point[1]))
-        polygons.append({"polygon": [ring], "fill": fill, "line": line, "label": feature.get("label") or ""})
+        polygons.append(
+            {
+                "polygon": [ring],
+                "fill": fill,
+                "line": line,
+                **_tip_fields(feature.get("name") or feature.get("label") or "", feature.get("detail") or "", feature.get("note") or ""),
+            }
+        )
 
     has_polygon = any(feature.get("polygon") for feature in features)
     if len(features) == 1 and not has_polygon:
@@ -639,7 +676,7 @@ def _render_location_map(features: list[dict]) -> None:
         initial_view_state=pdk.ViewState(latitude=mid_lat, longitude=mid_lon, zoom=zoom),
         map_style=_AERIAL_MAP_STYLE_URL,
         map_provider="maplibre",
-        tooltip={"text": "{label}"},
+        tooltip=_MAP_TOOLTIP,
     )
     st.pydeck_chart(deck, height=460)
 
@@ -1819,12 +1856,8 @@ def _render_share_map(items: list[dict], state_key: str) -> None:
         lon = float(item["lon"])
         rgb = _hex_rgb(item["color"])
         fill = [rgb[0], rgb[1], rgb[2], 150]
-        label = f"{item['number']}. {item['name']}"
         detail = " / ".join(part for part in (item.get("risk") or "", item.get("area") or "") if part)
-        if detail:
-            label = f"{label}　{detail}"
-        if item.get("note"):
-            label = f"{label}　{item['note']}"
+        tip = _tip_fields(f"{item['number']}. {item['name']}", detail, item.get("note") or "")
         lons.append(lon)
         lats.append(lat)
         ring = item.get("ring") or []
@@ -1835,15 +1868,15 @@ def _render_share_map(items: list[dict], state_key: str) -> None:
             for point in polygon:
                 lons.append(float(point[0]))
                 lats.append(float(point[1]))
-            polygons.append({"polygon": [polygon], "fill": fill, "line": [255, 255, 255, 255], "label": label})
+            polygons.append({"polygon": [polygon], "fill": fill, "line": [255, 255, 255, 255], **tip})
         points.append(
             {
                 "position": [lon, lat],
                 "fill": [rgb[0], rgb[1], rgb[2], 235],
-                "label": label,
+                **tip,
             }
         )
-        marker_labels.append({"position": [lon, lat], "text": str(item["number"]), "label": label})
+        marker_labels.append({"position": [lon, lat], "text": str(item["number"]), **tip})
 
     if choice not in place_labels:
         choice = "全体を表示"
@@ -1910,7 +1943,7 @@ def _render_share_map(items: list[dict], state_key: str) -> None:
         ),
         map_style=_AERIAL_MAP_STYLE_URL,
         map_provider="maplibre",
-        tooltip={"text": "{label}"},
+        tooltip=_MAP_TOOLTIP,
     )
     st.pydeck_chart(deck, height=560, key=f"{state_key}_{choice}")
     st.caption("ドラッグで移動、スクロールやピンチで拡大・縮小できます。航空写真: 国土地理院")
@@ -1972,7 +2005,15 @@ def _show_share(records: list[dict]) -> None:
 def _map_feature(label_prefix: str, location: dict, hazard: dict | None) -> dict:
     risk = hazard["risk"] if hazard else ""
     label = label_prefix if not risk else f"{label_prefix}　{_risk_short(risk)}"
+    area_m2 = location.get("area_m2")
+    detail_parts = []
+    if risk:
+        detail_parts.append(_risk_short(risk))
+    if area_m2:
+        detail_parts.append(f"地積 {_fmt_m2(area_m2)}㎡" + ("（手入力）" if location.get("area_manual") else ""))
     return {
+        "name": label_prefix,
+        "detail": " / ".join(detail_parts),
         "lat": location["lat"],
         "lon": location["lon"],
         "polygon": location.get("polygon"),
