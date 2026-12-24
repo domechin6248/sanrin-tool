@@ -1426,6 +1426,13 @@ def _show_risk_detail(risk: str) -> None:
         )
 
 
+def _fmt_m2(value: float, comma: bool = True) -> str:
+    """地積の表示。備付地図の計算値は小数1桁、登記簿の値を手入力したときは小数2桁まで出す。"""
+    one = round(float(value), 1)
+    digits = 1 if abs(float(value) - one) < 1e-6 else 2
+    return f"{float(value):{',' if comma else ''}.{digits}f}"
+
+
 def _google_maps_url(lat: float, lon: float) -> str:
     query = urllib.parse.urlencode({"api": "1", "query": f"{lat:.7f},{lon:.7f}"})
     return f"https://www.google.com/maps/search/?{query}"
@@ -1513,7 +1520,7 @@ def _share_items(records: list[dict]) -> list[dict]:
             {
                 "name": _share_place_name(record),
                 "risk": risk,
-                "area": f"{area_m2:,.1f}㎡" if area_m2 else "",
+                "area": f"{_fmt_m2(area_m2)}㎡" if area_m2 else "",
                 "note": note,
                 "lat": round(lat, 7),
                 "lon": round(lon, 7),
@@ -2229,12 +2236,12 @@ def _quote_risk_amount(zone: str, area_m2: float) -> tuple[int, str]:
     if zone == "レッド":
         units = _quote_area_units(area_m2)
         amount = units * _QUOTE_RED_PER_1000M2
-        area_note = f"{area_m2:,.1f}㎡" if area_m2 > 0 else "面積未入力→1,000㎡分で仮計算"
+        area_note = f"{_fmt_m2(area_m2)}㎡" if area_m2 > 0 else "面積未入力→1,000㎡分で仮計算"
         return amount, f"特別警戒区域 {area_note} / {units}×{_yen_text(_QUOTE_RED_PER_1000M2)}"
     if zone == "イエロー":
         units = _quote_area_units(area_m2)
         amount = units * _QUOTE_YELLOW_PER_1000M2
-        area_note = f"{area_m2:,.1f}㎡" if area_m2 > 0 else "面積未入力→1,000㎡分で仮計算"
+        area_note = f"{_fmt_m2(area_m2)}㎡" if area_m2 > 0 else "面積未入力→1,000㎡分で仮計算"
         return amount, f"警戒区域 {area_note} / {units}×{_yen_text(_QUOTE_YELLOW_PER_1000M2)}"
     return 0, ""
 
@@ -2372,7 +2379,7 @@ def _quote_plan(rows: list[dict]) -> dict:
                     "地番": item["地番"],
                     "ハザード判定": item["ハザード判定"],
                     "固定資産税額": _yen_text(item["固定資産税額"]),
-                    "地積": f"{area_m2:,.1f}㎡" if area_m2 > 0 else "未入力",
+                    "地積": f"{_fmt_m2(area_m2)}㎡" if area_m2 > 0 else "未入力",
                     "計算": item["risk_formula"],
                     "金額": _yen_text(item["risk_amount"]),
                     "_amount": item["risk_amount"],
@@ -2431,7 +2438,7 @@ def _quote_doc_url(total: int, rows: list[dict], plan: dict | None = None) -> st
         record = report.get(label)
         if record:
             location = record.get("location") or {}
-            area = f"{location['area_m2']:.1f}" if location.get("area_m2") else ""
+            area = _fmt_m2(location["area_m2"], comma=False) if location.get("area_m2") else ""
             params.append(("land", "|".join([
                 str(record.get("address") or ""),
                 str(record.get("chiban") or ""),
@@ -2507,7 +2514,7 @@ def _write_quote_widgets(rows: list[dict]) -> None:
         st.session_state[f"quote_tax_{index}"] = _quote_tax_text(row["固定資産税額"])
         st.session_state[f"quote_zone_{index}"] = row["ハザード判定"]
         area = row["面積_m2"]
-        st.session_state[f"quote_area_{index}"] = f"{area:.1f}" if area > 0 else ""
+        st.session_state[f"quote_area_{index}"] = _fmt_m2(area, comma=False) if area > 0 else ""
     index = len(cleaned)
     while f"quote_tax_{index}" in st.session_state or f"quote_area_{index}" in st.session_state:
         for name in ("chiban", "tax", "zone", "area"):
@@ -2603,7 +2610,7 @@ def _show_quote() -> None:
         area_key = f"quote_area_{index}"
         if area_key not in st.session_state:
             area = _quote_area_m2(row.get("面積_m2"))
-            st.session_state[area_key] = f"{area:.1f}" if area > 0 else ""
+            st.session_state[area_key] = _fmt_m2(area, comma=False) if area > 0 else ""
     if st.session_state.get("last_report"):
         st.button("判定結果の地番を見積へ入れる", on_click=_load_quote_from_report)
         quote_labels = {row["地番"] for row in _quote_rows_from_widgets()}
@@ -2706,29 +2713,105 @@ def _needs_manual_location(record: dict) -> bool:
     return location["precision"] in ("town", "banchi", "nearby")
 
 
-def _show_manual_locations(records: list[dict]) -> None:
-    """位置が近似の筆に、地図で確かめた位置を入れて、判定し直せるようにする。"""
-    targets = [(index, record) for index, record in enumerate(records) if _needs_manual_location(record)]
+def _show_area_editor(records: list[dict]) -> None:
+    """各筆の地積を、登記簿の値に手入力で書き換えられるようにする（見積・書類にも、その値を使う）。"""
+    targets = [
+        (index, record)
+        for index, record in enumerate(records)
+        if record.get("location") and not record.get("error") and record["location"]["precision"] != "town"
+    ]
     if not targets:
         return
     report_id = st.session_state.get("report_id", 0)
     st.markdown("---")
-    st.subheader("📌 位置を指定して判定し直す")
+    st.subheader("📐 地積を手入力で修正")
     st.write(
-        "備付地図に位置が無い筆は、おおよその位置で表示しています。"
-        "MAPPLE法務局地図などで地番を確かめたら、その場所の緯度経度か、地図のURLを入れてください。"
-        "指定した位置で、判定をやり直します。"
+        "結果の地積は、備付地図の図形から計算した値で、登記簿の地積とは少しずれます。"
+        "登記簿の地積（㎡）を入れて「地積を反映」を押すと、結果・見積・書類にその値を使います。"
     )
+    st.caption("0 にすると、備付地図から計算した値に戻します。")
+    inputs: dict[int, float] = {}
+    for index, record in targets:
+        location = record["location"]
+        label = f"{record['town']} {record['chiban']}".strip()
+        current = float(location.get("area_m2") or 0.0)
+        computed = location.get("area_computed")
+        with st.container(border=True):
+            note = "手入力済み" if location.get("area_manual") else (
+                "備付地図から計算した値" if current > 0 else "地積の情報がありません"
+            )
+            st.markdown(f"**{label}**　（今の地積: {current:,.2f}㎡ ／ {note}）")
+            inputs[index] = st.number_input(
+                "登記簿の地積（㎡）",
+                min_value=0.0,
+                max_value=100_000_000.0,
+                value=current,
+                step=0.01,
+                format="%.2f",
+                key=f"area_edit_{report_id}_{index}_{current:.2f}_{int(bool(location.get('area_manual')))}",
+            )
+    if not st.button("地積を反映", type="primary", key=f"area_apply_{report_id}"):
+        return
+    changed = 0
+    for index, value in inputs.items():
+        location = records[index]["location"]
+        current = float(location.get("area_m2") or 0.0)
+        if abs(value - current) < 1e-9:
+            continue
+        if value > 0:
+            if not location.get("area_manual"):
+                location["area_computed"] = location.get("area_m2")
+            location["area_m2"] = round(value, 2)
+            location["area_manual"] = True
+        else:
+            location["area_m2"] = location.pop("area_computed", None)
+            location.pop("area_manual", None)
+        changed += 1
+    if changed:
+        st.session_state.last_report = records
+        st.session_state.quote_resync = True
+        st.rerun()
+
+
+def _show_manual_locations(records: list[dict]) -> None:
+    """地図で確かめた位置（Googleマップのピンなど）を入れて、判定し直せるようにする。
+
+    位置が近似の筆は、いつも表示する。位置が見つかっている筆も、ずれているときのために折りたたんで置く。
+    """
+    approximate = [(index, record) for index, record in enumerate(records) if _needs_manual_location(record)]
+    exact = [
+        (index, record)
+        for index, record in enumerate(records)
+        if record.get("location")
+        and not record.get("error")
+        and record.get("hazard")
+        and record["location"]["precision"] in ("parcel", "parent", "manual")
+    ]
+    if not approximate and not exact:
+        return
+    report_id = st.session_state.get("report_id", 0)
+    st.markdown("---")
+    st.subheader("📌 位置を指定して判定し直す")
+    if approximate:
+        st.write(
+            "備付地図に位置が無い筆は、おおよその位置で表示しています。"
+            "MAPPLE法務局地図などで地番を確かめたら、その場所の緯度経度か、地図のURLを入れてください。"
+            "指定した位置で、判定をやり直します。"
+        )
+    else:
+        st.write("位置がずれているときは、Googleマップなどでピンを合わせた場所のURLか緯度経度を入れてください。")
     st.caption(
         "入れられるもの: 「31.7869, 130.3964」の緯度経度、Googleマップ・地理院地図・MAPPLE・Yahoo!地図のURL。"
         "地図で筆の中心まで拡大してから、アドレスバーのURLをそのまま貼り付けられます。"
         "短縮URL（maps.app.goo.gl など）は読めないため、緯度経度を入れてください。"
+        "手入力した地積は、位置を直しても、そのまま残ります。"
     )
     leftover = st.session_state.pop("manual_location_problems", None)
     if leftover:
         st.warning("位置を読み取れなかった筆: " + "、".join(leftover) + "。日本国内の緯度経度、または地図のURLを入れてください。")
     inputs: dict[int, str] = {}
-    for index, record in targets:
+
+    def _draw(index: int, record: dict) -> None:
         location = record["location"]
         label = f"{record['town']} {record['chiban']}".strip()
         with st.container(border=True):
@@ -2739,10 +2822,19 @@ def _show_manual_locations(records: list[dict]) -> None:
                 placeholder="31.7869, 130.3964 または 地図のURL",
                 label_visibility="collapsed",
             )
-            st.link_button(
+            columns = st.columns(2)
+            columns[0].link_button(
                 "MAPPLE法務局地図で地番を確かめる",
                 _mapple_url(location["lat"], location["lon"]),
             )
+            columns[1].link_button("Googleマップで開く", _google_maps_url(location["lat"], location["lon"]))
+
+    for index, record in approximate:
+        _draw(index, record)
+    if exact:
+        with st.expander("位置が見つかっている筆も、ピンで直す", expanded=not approximate):
+            for index, record in exact:
+                _draw(index, record)
     if not st.button("指定した位置で判定し直す", type="primary", key=f"manual_apply_{report_id}"):
         return
     changed = 0
@@ -2762,6 +2854,7 @@ def _show_manual_locations(records: list[dict]) -> None:
         except HazardLookupError as exc:
             problems.append(f"{label}（{exc}）")
             continue
+        previous = record.get("location") or {}
         record["location"] = {
             "lat": lat,
             "lon": lon,
@@ -2770,6 +2863,9 @@ def _show_manual_locations(records: list[dict]) -> None:
             "polygon": None,
             "area_m2": None,
         }
+        if previous.get("area_manual"):  # 手入力した地積は、位置を直しても残す
+            record["location"]["area_m2"] = previous.get("area_m2")
+            record["location"]["area_manual"] = True
         record["hazard"] = hazard
         changed += 1
     if problems:
@@ -2826,7 +2922,10 @@ def _show_report(records: list[dict]) -> None:
                 st.metric(label="経度", value=f"{location['lon']:.7f}")
             if area_m2:
                 with metric_columns[2]:
-                    st.metric(label="地積", value=f"{area_m2:,.1f} ㎡")
+                    st.metric(
+                        label="地積（手入力）" if location.get("area_manual") else "地積",
+                        value=f"{_fmt_m2(area_m2)} ㎡",
+                    )
             if hazard:
                 _show_risk_detail(hazard["risk"])
                 st.caption(
@@ -2874,7 +2973,7 @@ def _show_report(records: list[dict]) -> None:
             if record["location"].get("area_m2")
         ]
         if areas:
-            st.metric("地積の合計", f"{sum(areas):,.1f} ㎡")
+            st.metric("地積の合計", f"{_fmt_m2(sum(areas))} ㎡")
         def _where(record: dict) -> str:
             return f"{record['town']} {record['chiban']}".strip()
 
@@ -2923,7 +3022,7 @@ def _show_report(records: list[dict]) -> None:
                     "所在": record["town"],
                     "地番": record["chiban"],
                     "判定": _risk_short(record["hazard"]["risk"]),
-                    "地積（㎡）": f"{area_m2:,.1f}" if area_m2 else "",
+                    "地積（㎡）": _fmt_m2(area_m2) if area_m2 else "",
                     "緯度": f"{location['lat']:.7f}",
                     "経度": f"{location['lon']:.7f}",
                     "備考": _precision_note(location["precision"], location["display_name"]),
@@ -2958,6 +3057,7 @@ def _show_report(records: list[dict]) -> None:
                     f"{len(approximate)}筆は、筆そのものの位置ではなく、近似の位置です（備考欄を見てください）：{names}"
                     + ("\n\n同じ番号の番地を使っているため、地図のピンが同じ場所に重なっています。" if overlap else "")
                 )
+    _show_area_editor(records)
     _show_manual_locations(records)
     _show_share(records)
 
