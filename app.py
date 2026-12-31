@@ -2256,12 +2256,15 @@ if default_town:
     st.caption("町を選んで地番を書き、「この地番を追加」を押してください。別の町も同じ手順で一覧に足せます。")
 submitted = st.button("🔍 査定・ハザード調査を実行する", type="primary")
 
-# 引き取り費用（最新の不動産引き取り料金規定）
-# ・基本料金 / 4筆目以降は税額区分
+# 引き取り費用
+# ・通常料金はホームページの料金シミュレーションと同じ計算
+# ・シミュレーションは区域外の概算なので、警戒区域の加算は含まない
 # ・警戒区域（イエロー）・特別警戒区域（レッド）は、通常料金に加えて面積1,000㎡ごとに加算
 _QUOTE_BASIC_PARCELS = 3
 _QUOTE_BASIC_TAX_LIMIT = 10_000
 _QUOTE_BASIC_FEE = 300_000
+_QUOTE_TAX_SCALE = 30
+_QUOTE_EXEMPT_FEE = 100_000
 _QUOTE_AREA_UNIT_M2 = 1_000
 _QUOTE_YELLOW_PER_1000M2 = 100_000
 _QUOTE_RED_PER_1000M2 = 200_000
@@ -2329,18 +2332,31 @@ def _quote_risk_amount(zone: str, area_m2: float) -> tuple[int, str]:
 
 
 def _quote_extra_amount(tax: int) -> tuple[int, str]:
-    """基本枠に入らない筆。年間固定資産税額の区分で加算する。"""
+    """基本枠に入らない筆。ホームページの4筆目以降と同じ区分。"""
     if tax <= 0:
-        return 100_000, "免税点未満（非課税）"
+        return _QUOTE_EXEMPT_FEE, "免税点未満（非課税）"
     if tax <= 1_500:
         return 50_000, "固定資産税額 1,500円以下"
-    steps = math.ceil((tax - 1_500) / 1_500)
-    amount = 50_000 * (steps + 1)
-    band_end = 1_500 * (steps + 1)
+    steps = (tax - 1) // 1_500 + 1
+    amount = 50_000 * steps
+    band_end = 1_500 * steps
     band_start = band_end - 1_499
     if tax >= 21_001:
         return amount, f"{_yen_text(band_start)}〜{_yen_text(band_end)}（1,500円ごとに＋50,000円）"
     return amount, f"固定資産税額 {_yen_text(band_start)}〜{_yen_text(band_end)}"
+
+
+def _quote_base_group_cost(group: list[dict]) -> int:
+    """ホームページの基本枠。1〜3筆の通常料金で、最低額は基本料金。"""
+    exempt_count = sum(1 for item in group if item["固定資産税額"] <= 0)
+    tax_sum = sum(item["固定資産税額"] for item in group if item["固定資産税額"] > 0)
+    if exempt_count == 0:
+        return _QUOTE_BASIC_FEE + max(0, tax_sum - _QUOTE_BASIC_TAX_LIMIT) * _QUOTE_TAX_SCALE
+    frame = _QUOTE_BASIC_FEE - exempt_count * _QUOTE_EXEMPT_FEE
+    scaled = tax_sum * _QUOTE_TAX_SCALE
+    if scaled <= frame:
+        return _QUOTE_BASIC_FEE
+    return _QUOTE_BASIC_FEE + (scaled - frame)
 
 
 def _quote_rows(raw_rows: object) -> list[dict]:
@@ -2376,7 +2392,11 @@ def _quote_rows(raw_rows: object) -> list[dict]:
 
 
 def _quote_plan(rows: list[dict]) -> dict:
-    """通常料金（基本枠＋追加）に、警戒区域のリスク引受料を加算する。"""
+    """通常料金はホームページの概算と同じ。そのうえで警戒区域のリスク引受料を加算する。
+
+    基本枠は最大3筆。合計が安い組み合わせを選ぶ。
+    基本枠の外の筆は、その筆の年間固定資産税額の区分で加算する。
+    """
     priced = []
     for index, row in enumerate(rows):
         risk_amount, risk_formula = _quote_risk_amount(row["ハザード判定"], row.get("面積_m2") or 0.0)
@@ -2396,49 +2416,55 @@ def _quote_plan(rows: list[dict]) -> dict:
         for index in range(start, len(priced)):
             yield from candidates(size, index + 1, chosen + (index,))
 
-    def total_for(frame: tuple[int, ...]) -> int:
+    def normal_total(frame: tuple[int, ...]) -> int:
         inside = set(frame)
-        basic = _QUOTE_BASIC_FEE if frame else 0
-        extra = 0
+        group = [priced[index] for index in frame]
+        total = _quote_base_group_cost(group) if group else 0
         for item in priced:
             if item["index"] in inside:
                 continue
             fee, _formula = _quote_extra_amount(item["固定資産税額"])
-            extra += fee
-        risk = sum(item["risk_amount"] for item in priced)
-        return basic + extra + risk
+            total += fee
+        return total
 
-    must_cover = any(item["固定資産税額"] <= _QUOTE_BASIC_TAX_LIMIT for item in priced)
-    best_key = None
+    best_total = None
     best_frame: tuple[int, ...] = ()
-    for size in range(0, min(_QUOTE_BASIC_PARCELS, len(priced)) + 1):
-        for frame in candidates(size, 0, ()):
-            if must_cover and size == 0:
-                continue
-            tax_sum = sum(priced[index]["固定資産税額"] for index in frame)
-            if tax_sum > _QUOTE_BASIC_TAX_LIMIT:
-                continue
-            total = total_for(frame)
-            # 金額が同じなら、入る筆数を多くする。
-            key = (total, -len(frame), tax_sum, frame)
-            if best_key is None or key < best_key:
-                best_key = key
+    base_size = min(_QUOTE_BASIC_PARCELS, len(priced))
+    if priced:
+        for frame in candidates(base_size, 0, ()):
+            total = normal_total(frame)
+            if best_total is None or total < best_total:
+                best_total = total
                 best_frame = frame
 
     frame_indexes = set(best_frame)
     frame_parcels = [item for item in priced if item["index"] in frame_indexes]
     frame_lines = []
+    frame_tax = sum(item["固定資産税額"] for item in frame_parcels)
+    base_cost = _quote_base_group_cost(frame_parcels) if frame_parcels else 0
+    base_surcharge = max(0, base_cost - _QUOTE_BASIC_FEE) if frame_parcels else 0
     if frame_parcels:
         frame_lines.append(
             {
                 "地番": "、".join(item["地番"] for item in frame_parcels),
                 "ハザード判定": "／".join(sorted({item["ハザード判定"] for item in frame_parcels})),
-                "固定資産税額": _yen_text(sum(item["固定資産税額"] for item in frame_parcels)),
+                "固定資産税額": _yen_text(frame_tax),
                 "計算": f"基本引き取り料金（{len(frame_parcels)}筆・税込）",
                 "金額": _yen_text(_QUOTE_BASIC_FEE),
                 "_amount": _QUOTE_BASIC_FEE,
             }
         )
+        if base_surcharge:
+            frame_lines.append(
+                {
+                    "地番": "、".join(item["地番"] for item in frame_parcels),
+                    "ハザード判定": "",
+                    "固定資産税額": _yen_text(frame_tax),
+                    "計算": "基本料金を上回る加算（筆数と年間固定資産税額）",
+                    "金額": _yen_text(base_surcharge),
+                    "_amount": base_surcharge,
+                }
+            )
     extra_lines = []
     risk_lines = []
     for item in priced:
@@ -2470,7 +2496,6 @@ def _quote_plan(rows: list[dict]) -> dict:
     frame_subtotal = sum(line["_amount"] for line in frame_lines)
     extra_subtotal = sum(line["_amount"] for line in extra_lines)
     risk_subtotal = sum(line["_amount"] for line in risk_lines)
-    frame_tax = sum(priced[index]["固定資産税額"] for index in best_frame)
     return {
         "frame_lines": frame_lines,
         "extra_lines": extra_lines,
@@ -2480,6 +2505,7 @@ def _quote_plan(rows: list[dict]) -> dict:
         "extra_subtotal": extra_subtotal,
         "risk_subtotal": risk_subtotal,
         "frame_tax": frame_tax,
+        "base_surcharge": base_surcharge,
         "total": frame_subtotal + extra_subtotal + risk_subtotal,
     }
 
@@ -2487,9 +2513,10 @@ def _quote_plan(rows: list[dict]) -> dict:
 
 def _quote_item_label(line: dict) -> str:
     """見積書の明細に載せる項目名（基本料金と追加料金）。"""
-    if str(line.get("計算", "")).startswith("基本引き取り料金"):
-        return f"{line['計算']}（{line['地番']}）"
-    return f"{line['地番']}（追加料金・{line['計算']}）"
+    calc = str(line.get("計算", ""))
+    if calc.startswith("基本引き取り料金") or calc.startswith("基本料金を上回る加算"):
+        return f"{calc}（{line['地番']}）"
+    return f"{line['地番']}（追加料金・{calc}）"
 
 
 def _quote_risk_label(line: dict) -> str:
@@ -2676,8 +2703,11 @@ def _show_quote() -> None:
     st.subheader("💴 引き取り費用の見積")
     st.caption(
         "各筆の固定資産税額（円）と地積（㎡）を入力してください。"
-        "通常は、最大3筆かつ年間固定資産税の合計が1万円以下で基本料金30万円（税込）です。"
-        "収まらない筆は税額の区分で加算します。"
+        "通常料金は、ホームページの料金シミュレーションと同じ計算です。"
+        "1〜3筆は基本料金30万円を最低額とし、筆数と年間固定資産税額に応じて算出します。"
+        "税額が高い場合は、基本料金を上回ることがあります。"
+        "3筆を超える筆は、その筆の年間固定資産税額の区分で加算します。"
+        "ホームページの概算は区域外の金額です。"
         "警戒区域（イエロー）は面積1,000㎡ごとに10万円、特別警戒区域（レッド）は1,000㎡ごとに20万円を、通常料金に加算します。"
         "一部でも区域に入っていれば対象です。"
     )
@@ -2734,7 +2764,7 @@ def _show_quote() -> None:
             zone_name = _quote_zone(zone)
             area_m2 = _quote_area_m2(area)
             if zone_name == "通常":
-                st.caption("通常の筆は、下の基本料金30万円、または枠外の追加料金で計算します。")
+                st.caption("通常の筆は、基本枠の料金、または枠外の追加料金で計算します。")
             else:
                 amount, formula = _quote_risk_amount(zone_name, area_m2)
                 st.write(f"この筆のリスク引受料　**{_yen_text(amount)}**（通常料金に加算）")
@@ -2764,13 +2794,18 @@ def _show_quote() -> None:
         st.markdown("**基本枠の内訳**")
         st.caption(
             f"{plan['frame_count']}筆 / 最大{_QUOTE_BASIC_PARCELS}筆　"
-            f"固定資産税の合計 {_yen_text(plan['frame_tax'])} / 上限 {_yen_text(_QUOTE_BASIC_TAX_LIMIT)}"
+            f"固定資産税の合計 {_yen_text(plan['frame_tax'])}"
+            + (
+                f"　基本料金を上回る{_yen_text(plan['base_surcharge'])}を加算しています。"
+                if plan.get("base_surcharge")
+                else ""
+            )
         )
         if plan["frame_lines"]:
             _show_quote_table(plan["frame_lines"])
             st.write(f"基本枠の小計　**{_yen_text(plan['frame_subtotal'])}**")
         else:
-            st.write("基本枠に入る筆はありません。税額の合計が1万円を超える筆は、追加として計算しています。")
+            st.write("基本枠に入る筆はありません。")
     with st.container(border=True):
         st.markdown("**枠外の追加内訳**")
         if plan["extra_lines"]:
